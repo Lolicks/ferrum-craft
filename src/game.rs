@@ -292,7 +292,7 @@ impl Game {
                 self.respawn();
             }
         }
-        self.render(frame)?;
+        self.render(frame.software)?;
         if !self.paused {
             if let Some(center) = recenter_cursor() {
                 let pos = self.last_mouse_pos;
