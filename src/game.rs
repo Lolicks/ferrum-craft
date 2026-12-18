@@ -6,8 +6,8 @@ use ferrum_app::Frame;
 use ferrum_core::math::{Mat4, Vec3, Vec4};
 use ferrum_input::{KeyCode, MouseButton};
 use ferrum_render::{
-    BitmapFont, Blend, Camera3D, DrawState, Mesh, MeshDraw, MeshVertex, Shading, SoftwareRenderer,
-    Texture,
+    BitmapFont, Blend, Camera3D, DrawState, Mesh, MeshDraw, MeshVertex, Sampler, Shading,
+    SoftwareRenderer, SoftwareSprite, Texture,
 };
 
 use crate::atlas;
@@ -772,6 +772,158 @@ pub fn bench(frames: u32) {
         game.stat_frags / f,
         game.stat_culled / f,
         game.stat_frames
+    );
+
+    // --- micro benchmarks: isolate per-triangle vs per-fragment cost ---
+    let eye = game.player.eye();
+    let fwd = game.player.forward();
+    let camera = Camera3D::perspective(
+        [eye.x, eye.y, eye.z],
+        [eye.x + fwd.x, eye.y + fwd.y, eye.z + fwd.z],
+        [0.0, 1.0, 0.0],
+        FOV_Y,
+        528.0 / 330.0,
+        NEAR,
+        FAR,
+    );
+    let fog_start = ndc_depth(NEAR, FAR, DEFAULT_RENDER_DIST as f32 * 16.0 - 8.0);
+    let fog_end = ndc_depth(NEAR, FAR, DEFAULT_RENDER_DIST as f32 * 16.0 + 4.0);
+    let px = eye.x + fwd.x * 12.0;
+    let pz = eye.z + fwd.z * 12.0;
+    let tx = ((px / 16.0).floor() as i64).clamp(0, game.world.chunks_x as i64 - 1) as usize;
+    let tz = ((pz / 16.0).floor() as i64).clamp(0, game.world.chunks_z as i64 - 1) as usize;
+    let mut ci = tz * game.world.chunks_x + tx;
+    if game.world.chunks[ci].opaque.is_none() {
+        ci = game
+            .world
+            .chunks
+            .iter()
+            .position(|c| c.opaque.is_some())
+            .expect("some chunk has geometry");
+    }
+    let state_fog = DrawState {
+        shading: Shading::Unlit,
+        blend: Blend::Opaque,
+        cull: true,
+        fog_color: FOG_COLOR,
+        fog_density: 0.0,
+        fog_start,
+        fog_end,
+        write_depth: true,
+    };
+    let state_nofog = DrawState {
+        fog_start: 0.0,
+        fog_end: f32::MAX,
+        ..state_fog
+    };
+    {
+        let mesh = game.world.chunks[ci].opaque.as_ref().expect("mesh");
+        let d1 = MeshDraw {
+            model: Mat4::IDENTITY,
+            texture: Some(&game.atlas),
+            state: state_fog,
+            ..MeshDraw::default()
+        };
+        micro_bench(&mut sw, "near chunk atlas+unlit+fog", &camera, &d1, mesh, 20);
+        let d2 = MeshDraw {
+            model: Mat4::IDENTITY,
+            texture: Some(&game.white),
+            state: state_nofog,
+            ..MeshDraw::default()
+        };
+        micro_bench(&mut sw, "near chunk white+unlit nofog", &camera, &d2, mesh, 20);
+        let d3 = MeshDraw {
+            model: Mat4::IDENTITY,
+            texture: Some(&game.white),
+            state: DrawState {
+                shading: Shading::Flat,
+                ..state_nofog
+            },
+            ..MeshDraw::default()
+        };
+        micro_bench(&mut sw, "near chunk white+flat nofog", &camera, &d3, mesh, 20);
+        let d4 = MeshDraw {
+            model: Mat4::IDENTITY,
+            texture: Some(&game.white),
+            state: DrawState {
+                blend: Blend::Alpha,
+                write_depth: false,
+                ..state_nofog
+            },
+            ..MeshDraw::default()
+        };
+        micro_bench(&mut sw, "near chunk white+alpha nofog", &camera, &d4, mesh, 20);
+    }
+    // Sprite cost.
+    let sp_start = Instant::now();
+    let sp_iters = 20u32;
+    for _ in 0..sp_iters {
+        sw.clear([0, 0, 0, 255]);
+        sw.reset_stats();
+        for k in 0..100 {
+            let mut sp = SoftwareSprite::new(
+                [20.0 + (k % 10) as f32 * 45.0, 20.0 + (k / 10) as f32 * 28.0],
+                [40.0, 20.0],
+            );
+            sp.color = [1.0, 0.9, 0.8, 0.9];
+            sw.draw_sprite(&game.white, &sp, Sampler::default());
+        }
+    }
+    println!(
+        "  micro 100 white sprites 40x20: {:.3} ms",
+        sp_start.elapsed().as_secs_f64() * 1000.0 / sp_iters as f64
+    );
+
+    // Whole scene at different render distances.
+    for dist in [2, 3, 4] {
+        game.render_dist = dist;
+        game.stage_ms = [0.0; 5];
+        game.stat_tris = 0;
+        game.stat_frags = 0;
+        game.stat_culled = 0;
+        game.stat_frames = 0;
+        let iters = 8u32;
+        let t = Instant::now();
+        for i in 0..iters {
+            game.elapsed = i as f32 / 30.0;
+            game.target = game
+                .world
+                .raycast(game.player.eye(), game.player.forward(), 6.0);
+            game.render(&mut sw).expect("render");
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let stages = game.stage_ms.map(|v| (v / iters as f64 * 10.0).round() / 10.0);
+        println!(
+            "  scene dist={}: {:.1} ms/frame tris={} frags={} culled={} stages={:?}",
+            dist,
+            ms,
+            game.stat_tris / iters as u64,
+            game.stat_frags / iters as u64,
+            game.stat_culled / iters as u64,
+            stages
+        );
+    }
+}
+
+fn micro_bench(
+    sw: &mut SoftwareRenderer,
+    label: &str,
+    camera: &Camera3D,
+    draw: &MeshDraw<'_>,
+    mesh: &Mesh,
+    iters: u32,
+) {
+    let start = Instant::now();
+    for _ in 0..iters {
+        sw.clear([0, 0, 0, 255]);
+        sw.reset_stats();
+        sw.draw_mesh(mesh, camera, draw);
+    }
+    let ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    let st = sw.stats();
+    println!(
+        "  micro {label}: {ms:.3} ms  tris={} frags={} culled={}",
+        st.triangles, st.fragments, st.culled
     );
 }
 
