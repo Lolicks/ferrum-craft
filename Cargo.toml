@@ -1,0 +1,22 @@
+[package]
+name = "ferrum-craft"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace]
+
+[dependencies]
+ferrum-app = { git = "https://github.com/Lolicks/ferrum-engine", rev = "5465532a6a9312cf17371c0ba217af61dae7b3aa" }
+ferrum-core = { git = "https://github.com/Lolicks/ferrum-engine", rev = "5465532a6a9312cf17371c0ba217af61dae7b3aa" }
+ferrum-input = { git = "https://github.com/Lolicks/ferrum-engine", rev = "5465532a6a9312cf17371c0ba217af61dae7b3aa" }
+ferrum-render = { git = "https://github.com/Lolicks/ferrum-engine", rev = "5465532a6a9312cf17371c0ba217af61dae7b3aa" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

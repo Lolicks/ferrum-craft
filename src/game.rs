@@ -1,0 +1,698 @@
+//! Game state, input handling, physics glue and 3D rendering.
+
+use ferrum_app::Frame;
+use ferrum_core::math::{Mat4, Vec3};
+use ferrum_input::{KeyCode, MouseButton};
+use ferrum_render::{
+    BitmapFont, Blend, Camera3D, DrawState, Mesh, MeshDraw, MeshVertex, Sampler, Shading, Texture,
+};
+
+use crate::atlas;
+use crate::font;
+use crate::hud;
+use crate::player::{self, Player};
+use crate::world::{self, RayHit, World, AIR, GRASS, SEA_LEVEL, WATER, WORLD_HEIGHT};
+
+pub const DEFAULT_RENDER_DIST: i32 = 4;
+pub const FOV_Y: f32 = 1.221_730_5; // 70 degrees
+const NEAR: f32 = 0.08;
+const FAR: f32 = 180.0;
+const SKY_CLEAR: [u8; 4] = [133, 189, 242, 255];
+const FOG_COLOR: [f32; 3] = [133.0 / 255.0, 189.0 / 255.0, 242.0 / 255.0];
+const UNDERWATER_CLEAR: [u8; 4] = [22, 72, 140, 255];
+const UNDERWATER_FOG: [f32; 3] = [22.0 / 255.0, 72.0 / 255.0, 140.0 / 255.0];
+
+fn ndc_depth(near: f32, far: f32, view_dist: f32) -> f32 {
+    (far / (far - near)) * (1.0 - near / view_dist.max(near * 2.0))
+}
+
+fn push_quad(
+    verts: &mut Vec<MeshVertex>,
+    idx: &mut Vec<u32>,
+    corners: [[f32; 3]; 4],
+    normal: [f32; 3],
+    color: [f32; 4],
+) {
+    let base = verts.len() as u32;
+    for c in corners {
+        let mut v = MeshVertex::new(c, normal, [0.0, 0.0]);
+        v.color = color;
+        verts.push(v);
+    }
+    idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn push_box(
+    verts: &mut Vec<MeshVertex>,
+    idx: &mut Vec<u32>,
+    min: [f32; 3],
+    max: [f32; 3],
+    color: [f32; 4],
+) {
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    push_quad(verts, idx, [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], [1.0, 0.0, 0.0], color);
+    push_quad(verts, idx, [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], [-1.0, 0.0, 0.0], color);
+    push_quad(verts, idx, [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], [0.0, 1.0, 0.0], color);
+    push_quad(verts, idx, [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0], color);
+    push_quad(verts, idx, [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0], color);
+    push_quad(verts, idx, [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], [0.0, 0.0, -1.0], color);
+}
+
+/// 12 thin boxes forming the wireframe of the targeted block.
+fn build_outline_mesh() -> Mesh {
+    let mut verts = Vec::new();
+    let mut idx = Vec::new();
+    let lo = -0.006_f32;
+    let hi = 1.006_f32;
+    let h = 0.012_f32;
+    let color = [0.03, 0.03, 0.04, 1.0];
+    for yc in [lo, hi] {
+        for zc in [lo, hi] {
+            push_box(&mut verts, &mut idx, [lo - h, yc - h, zc - h], [hi + h, yc + h, zc + h], color);
+        }
+    }
+    for xc in [lo, hi] {
+        for zc in [lo, hi] {
+            push_box(&mut verts, &mut idx, [xc - h, lo - h, zc - h], [xc + h, hi + h, zc + h], color);
+        }
+    }
+    for xc in [lo, hi] {
+        for yc in [lo, hi] {
+            push_box(&mut verts, &mut idx, [xc - h, yc - h, lo - h], [xc + h, yc + h, hi + h], color);
+        }
+    }
+    Mesh::new(verts, idx)
+}
+
+/// Flat alpha-blended cloud layer seen from below.
+fn build_clouds(seed: u32, world_w: f32, world_d: f32) -> Mesh {
+    let mut verts = Vec::new();
+    let mut idx = Vec::new();
+    let cell = 20.0_f32;
+    let gap = 3.0_f32;
+    let y = 62.0_f32;
+    let n = 14i32;
+    let start_x = (world_w - n as f32 * cell) * 0.5;
+    let start_z = (world_d - n as f32 * cell) * 0.5;
+    let color = [1.0, 1.0, 1.0, 0.78];
+    for gz in 0..n {
+        for gx in 0..n {
+            if world::hash2(gx + 100, gz + 100, seed ^ 0xc10d) % 100 >= 42 {
+                continue;
+            }
+            let x0 = start_x + gx as f32 * cell + gap * 0.5;
+            let x1 = x0 + cell - gap;
+            let z0 = start_z + gz as f32 * cell + gap * 0.5;
+            let z1 = z0 + cell - gap;
+            push_quad(
+                &mut verts,
+                &mut idx,
+                [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]],
+                [0.0, -1.0, 0.0],
+                color,
+            );
+        }
+    }
+    Mesh::new(verts, idx)
+}
+
+#[cfg(windows)]
+fn recenter_cursor() -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != std::process::id() {
+            return None;
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let cx = (rc.right - rc.left) / 2;
+        let cy = (rc.bottom - rc.top) / 2;
+        let mut pt = POINT { x: cx, y: cy };
+        if ClientToScreen(hwnd, &mut pt) == 0 {
+            return None;
+        }
+        SetCursorPos(pt.x, pt.y);
+        Some((cx as f32, cy as f32))
+    }
+}
+
+#[cfg(not(windows))]
+fn recenter_cursor() -> Option<(f32, f32)> {
+    None
+}
+
+pub struct Game {
+    pub world: World,
+    pub player: Player,
+    pub atlas: Texture,
+    pub white: Texture,
+    pub font: BitmapFont,
+    pub clouds: Mesh,
+    pub outline: Mesh,
+    pub hotbar: [u8; 9],
+    pub selected: usize,
+    pub paused: bool,
+    pub render_dist: i32,
+    pub debug: bool,
+    pub fps: f32,
+    pub break_cooldown: f32,
+    pub place_cooldown: f32,
+    pub spawn: Vec3,
+    pub target: Option<RayHit>,
+    pub elapsed: f32,
+    pending_shift: (f32, f32),
+    has_pending: bool,
+    skip_look: bool,
+    last_mouse_pos: (f32, f32),
+}
+
+impl Game {
+    pub fn new(seed: u32) -> Self {
+        let world = World::generate(seed, 10, 10);
+        let atlas = atlas::build_atlas();
+        let white = Texture::solid(2, 2, [255, 255, 255, 255]);
+        let font = font::build_font();
+        let clouds = build_clouds(seed, world.width() as f32, world.depth() as f32);
+        let outline = build_outline_mesh();
+        let spawn = find_spawn(&world);
+        let player = Player::new(spawn, 0.7);
+        Self {
+            world,
+            player,
+            atlas,
+            white,
+            font,
+            clouds,
+            outline,
+            hotbar: world::HOTBAR_BLOCKS,
+            selected: 0,
+            paused: true,
+            render_dist: DEFAULT_RENDER_DIST,
+            debug: false,
+            fps: 0.0,
+            break_cooldown: 0.0,
+            place_cooldown: 0.0,
+            spawn,
+            target: None,
+            elapsed: 0.0,
+            pending_shift: (0.0, 0.0),
+            has_pending: false,
+            skip_look: true,
+            last_mouse_pos: (0.0, 0.0),
+        }
+    }
+
+    pub fn respawn(&mut self) {
+        self.player.pos = self.spawn;
+        self.player.vel = Vec3::ZERO;
+        self.player.flying = false;
+    }
+
+    fn pause(&mut self, frame: &mut Frame<'_>) {
+        self.paused = true;
+        self.has_pending = false;
+        self.pending_shift = (0.0, 0.0);
+        self.target = None;
+        frame.set_cursor_visible(true);
+    }
+
+    fn resume(&mut self, frame: &mut Frame<'_>) {
+        self.paused = false;
+        self.skip_look = true;
+        self.has_pending = false;
+        self.pending_shift = (0.0, 0.0);
+        self.break_cooldown = 0.25;
+        self.place_cooldown = 0.25;
+        self.target = None;
+        frame.set_cursor_visible(false);
+    }
+
+    fn block_intersects_player(&self, bx: i32, by: i32, bz: i32) -> bool {
+        let p = self.player.pos;
+        let px0 = p.x - player::HALF_WIDTH;
+        let px1 = p.x + player::HALF_WIDTH;
+        let py0 = p.y;
+        let py1 = p.y + player::HEIGHT;
+        let pz0 = p.z - player::HALF_WIDTH;
+        let pz1 = p.z + player::HALF_WIDTH;
+        let bx0 = bx as f32;
+        let bx1 = bx0 + 1.0;
+        let by0 = by as f32;
+        let by1 = by0 + 1.0;
+        let bz0 = bz as f32;
+        let bz1 = bz0 + 1.0;
+        px0 < bx1 && px1 > bx0 && py0 < by1 && py1 > by0 && pz0 < bz1 && pz1 > bz0
+    }
+
+    /// One frame: input, simulation, rendering, cursor recentering.
+    pub fn frame(&mut self, frame: &mut Frame<'_>) -> Result<(), String> {
+        let dt = frame.dt.clamp(0.0, 0.05);
+        if dt > 0.0001 {
+            let inst = 1.0 / dt;
+            self.fps = if self.fps <= 0.0 {
+                inst
+            } else {
+                self.fps * 0.92 + inst * 0.08
+            };
+        }
+        self.elapsed = frame.elapsed;
+        self.handle_input(frame, dt);
+        if !self.paused {
+            if dt > 0.0 {
+                self.player.update(&self.world, frame.input, dt);
+            }
+            if self.player.pos.y < -8.0 {
+                self.respawn();
+            }
+        }
+        self.render(frame)?;
+        if !self.paused {
+            if let Some(center) = recenter_cursor() {
+                let pos = self.last_mouse_pos;
+                self.pending_shift = (center.0 - pos.0, center.1 - pos.1);
+                self.has_pending = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_input(&mut self, frame: &mut Frame<'_>, dt: f32) {
+        if self.paused {
+            if frame.input.mouse_just_pressed(MouseButton::Left)
+                || frame.input.key_just_pressed(KeyCode::Enter)
+            {
+                self.resume(frame);
+            } else {
+                frame.set_cursor_visible(true);
+            }
+            return;
+        }
+        if frame.input.key_just_pressed(KeyCode::Escape) {
+            self.pause(frame);
+            return;
+        }
+        frame.set_cursor_visible(false);
+        let input = frame.input;
+
+        // --- mouse look with synthetic recentering compensation ---
+        let (raw_dx, raw_dy) = input.mouse_delta();
+        let pos = input.mouse_position();
+        self.last_mouse_pos = pos;
+        let mut dx = raw_dx;
+        let mut dy = raw_dy;
+        if self.has_pending {
+            dx -= self.pending_shift.0;
+            dy -= self.pending_shift.1;
+            self.has_pending = false;
+            self.pending_shift = (0.0, 0.0);
+        }
+        if self.skip_look {
+            self.skip_look = false;
+            dx = 0.0;
+            dy = 0.0;
+        }
+        dx = dx.clamp(-300.0, 300.0);
+        dy = dy.clamp(-300.0, 300.0);
+        self.player.apply_look(dx, dy);
+
+        let turn = 1.9 * dt;
+        if input.key_down(KeyCode::ArrowLeft) {
+            self.player.yaw -= turn;
+        }
+        if input.key_down(KeyCode::ArrowRight) {
+            self.player.yaw += turn;
+        }
+        if input.key_down(KeyCode::ArrowUp) {
+            self.player.pitch = (self.player.pitch + turn).clamp(-player::MAX_PITCH, player::MAX_PITCH);
+        }
+        if input.key_down(KeyCode::ArrowDown) {
+            self.player.pitch = (self.player.pitch - turn).clamp(-player::MAX_PITCH, player::MAX_PITCH);
+        }
+
+        if input.key_just_pressed(KeyCode::KeyF) {
+            self.player.flying = !self.player.flying;
+            self.player.vel.y = 0.0;
+        }
+
+        let digits = [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        for (i, key) in digits.iter().enumerate() {
+            if input.key_just_pressed(*key) {
+                self.selected = i;
+            }
+        }
+        let (_scroll_x, scroll_y) = input.mouse_wheel();
+        if scroll_y > 0.5 {
+            self.selected = (self.selected + 8) % 9;
+        } else if scroll_y < -0.5 {
+            self.selected = (self.selected + 1) % 9;
+        }
+        if input.key_just_pressed(KeyCode::Minus) {
+            self.render_dist = (self.render_dist - 1).clamp(2, 8);
+        }
+        if input.key_just_pressed(KeyCode::Equal) {
+            self.render_dist = (self.render_dist + 1).clamp(2, 8);
+        }
+        if input.key_just_pressed(KeyCode::F3) {
+            self.debug = !self.debug;
+        }
+
+        // --- targeting and block editing ---
+        let eye = self.player.eye();
+        let dir = self.player.forward();
+        self.target = self.world.raycast(eye, dir, 6.0);
+        self.break_cooldown -= dt;
+        self.place_cooldown -= dt;
+
+        if input.mouse_down(MouseButton::Left) && self.break_cooldown <= 0.0 {
+            if let Some(hit) = self.target {
+                if hit.block[1] > 0 {
+                    self.world.set_block(hit.block[0], hit.block[1], hit.block[2], AIR);
+                    self.break_cooldown = 0.18;
+                    self.target = self.world.raycast(eye, dir, 6.0);
+                }
+            }
+        }
+        if input.mouse_down(MouseButton::Right) && self.place_cooldown <= 0.0 {
+            if let Some(hit) = self.target {
+                let bx = hit.block[0] + hit.normal[0];
+                let by = hit.block[1] + hit.normal[1];
+                let bz = hit.block[2] + hit.normal[2];
+                let cur = self.world.get(bx, by, bz);
+                if (cur == AIR || cur == WATER)
+                    && by >= 1
+                    && by < WORLD_HEIGHT as i32
+                    && !self.block_intersects_player(bx, by, bz)
+                {
+                    self.world.set_block(bx, by, bz, self.hotbar[self.selected]);
+                    self.place_cooldown = 0.2;
+                    self.target = self.world.raycast(eye, dir, 6.0);
+                }
+            }
+        }
+        if input.mouse_just_pressed(MouseButton::Middle) {
+            if let Some(hit) = self.target {
+                if let Some(slot) = self.hotbar.iter().position(|&b| b == hit.block_id) {
+                    self.selected = slot;
+                } else {
+                    self.hotbar[self.selected] = hit.block_id;
+                }
+            }
+        }
+    }
+
+    fn render(&mut self, frame: &mut Frame<'_>) -> Result<(), String> {
+        frame.software.reset_stats();
+        let w = frame.software.width();
+        let h = frame.software.height();
+        let hf = h as f32;
+        let wf = w as f32;
+
+        let eye = self.player.eye();
+        let forward = self.player.forward();
+        let eye_block = self.world.get(
+            eye.x.floor() as i32,
+            eye.y.floor() as i32,
+            eye.z.floor() as i32,
+        );
+        let underwater = eye_block == WATER;
+        let clear = if underwater { UNDERWATER_CLEAR } else { SKY_CLEAR };
+        let fog_color = if underwater { UNDERWATER_FOG } else { FOG_COLOR };
+        frame.software.clear(clear);
+
+        let target = eye + forward;
+        let aspect = wf / hf.max(1.0);
+        let camera = Camera3D::perspective(
+            [eye.x, eye.y, eye.z],
+            [target.x, target.y, target.z],
+            [0.0, 1.0, 0.0],
+            FOV_Y,
+            aspect,
+            NEAR,
+            FAR,
+        );
+        let fog_start = ndc_depth(NEAR, FAR, self.render_dist as f32 * 16.0 - 8.0);
+        let fog_end = ndc_depth(NEAR, FAR, self.render_dist as f32 * 16.0 + 4.0);
+        let fog_start = fog_start.min(fog_end - 1e-5);
+
+        let draw_opaque = MeshDraw {
+            model: Mat4::IDENTITY,
+            texture: Some(&self.atlas),
+            state: DrawState {
+                shading: Shading::Unlit,
+                blend: Blend::Opaque,
+                cull: true,
+                fog_color,
+                fog_density: 0.0,
+                fog_start,
+                fog_end,
+                write_depth: true,
+            },
+            ..MeshDraw::default()
+        };
+
+        let chunks_x = self.world.chunks_x;
+        let chunks_z = self.world.chunks_z;
+        let max_d = self.render_dist as f32 * 16.0 + 14.0;
+        let max_d2 = max_d * max_d;
+        let flat_len = (forward.x * forward.x + forward.z * forward.z).sqrt();
+        let (fx, fz) = if flat_len > 1e-4 {
+            (forward.x / flat_len, forward.z / flat_len)
+        } else {
+            (0.0, 0.0)
+        };
+
+        // Opaque chunk geometry.
+        for cz in 0..chunks_z {
+            for cx in 0..chunks_x {
+                let ccx = cx as f32 * 16.0 + 8.0 - eye.x;
+                let ccz = cz as f32 * 16.0 + 8.0 - eye.z;
+                let d2 = ccx * ccx + ccz * ccz;
+                if d2 > max_d2 {
+                    continue;
+                }
+                if d2 > 30.0 * 30.0 && (ccx * fx + ccz * fz) < -12.0 {
+                    continue;
+                }
+                if let Some(mesh) = &self.world.chunks[cz * chunks_x + cx].opaque {
+                    frame.software.draw_mesh(mesh, &camera, &draw_opaque);
+                }
+            }
+        }
+
+        // Clouds.
+        let drift = (self.elapsed * 0.6).sin() * 5.0;
+        let draw_clouds = MeshDraw {
+            model: Mat4::from_translation(Vec3::new(drift, 0.0, 0.0)),
+            texture: Some(&self.white),
+            state: DrawState {
+                shading: Shading::Unlit,
+                blend: Blend::Alpha,
+                cull: true,
+                fog_color,
+                fog_density: 0.0,
+                fog_start,
+                fog_end,
+                write_depth: false,
+            },
+            ..MeshDraw::default()
+        };
+        frame.software.draw_mesh(&self.clouds, &camera, &draw_clouds);
+
+        // Translucent water surfaces.
+        let draw_water = MeshDraw {
+            model: Mat4::IDENTITY,
+            texture: Some(&self.white),
+            state: DrawState {
+                shading: Shading::Unlit,
+                blend: Blend::Alpha,
+                cull: true,
+                fog_color,
+                fog_density: 0.0,
+                fog_start,
+                fog_end,
+                write_depth: false,
+            },
+            ..MeshDraw::default()
+        };
+        for cz in 0..chunks_z {
+            for cx in 0..chunks_x {
+                let ccx = cx as f32 * 16.0 + 8.0 - eye.x;
+                let ccz = cz as f32 * 16.0 + 8.0 - eye.z;
+                let d2 = ccx * ccx + ccz * ccz;
+                if d2 > max_d2 {
+                    continue;
+                }
+                if d2 > 30.0 * 30.0 && (ccx * fx + ccz * fz) < -12.0 {
+                    continue;
+                }
+                if let Some(mesh) = &self.world.chunks[cz * chunks_x + cx].water {
+                    frame.software.draw_mesh(mesh, &camera, &draw_water);
+                }
+            }
+        }
+
+        // Targeted block outline.
+        if !self.paused {
+            if let Some(hit) = self.target {
+                let draw_outline = MeshDraw {
+                    model: Mat4::from_translation(Vec3::new(
+                        hit.block[0] as f32,
+                        hit.block[1] as f32,
+                        hit.block[2] as f32,
+                    )),
+                    texture: Some(&self.white),
+                    state: DrawState {
+                        shading: Shading::Unlit,
+                        blend: Blend::Opaque,
+                        cull: true,
+                        fog_density: 0.0,
+                        fog_start: 0.0,
+                        fog_end: f32::MAX,
+                        write_depth: true,
+                    },
+                    ..MeshDraw::default()
+                };
+                frame.software.draw_mesh(&self.outline, &camera, &draw_outline);
+            }
+        }
+
+        let stats = *frame.software.stats();
+
+        // --- HUD ---
+        if !self.paused {
+            hud::draw_crosshair(&mut frame.software, &self.white, w, h);
+            hud::draw_hotbar(
+                &mut frame.software,
+                &self.atlas,
+                &self.white,
+                &self.hotbar,
+                self.selected,
+                w,
+                h,
+            );
+            let name = world::block_name(self.hotbar[self.selected]);
+            let ns = 2.0;
+            let nx = (wf - hud::text_width(name, ns)) * 0.5;
+            hud::draw_text_shadow(
+                &mut frame.software,
+                &self.font,
+                name,
+                nx,
+                hf - 84.0,
+                ns,
+                [1.0, 0.97, 0.85, 1.0],
+            );
+            let p = self.player.pos;
+            let info = format!(
+                "FPS {}  XYZ {} {} {}  DIST {}",
+                self.fps.round() as i32,
+                p.x.floor() as i32,
+                p.y.floor() as i32,
+                p.z.floor() as i32,
+                self.render_dist
+            );
+            hud::draw_text_shadow(
+                &mut frame.software,
+                &self.font,
+                &info,
+                10.0,
+                8.0,
+                1.6,
+                [1.0, 1.0, 1.0, 0.95],
+            );
+            if self.debug {
+                let dbg = format!(
+                    "TRIS {}  FRAG {}  CULLED {}  DRAW {}",
+                    stats.triangles, stats.fragments, stats.culled, stats.draw_calls
+                );
+                hud::draw_text_shadow(
+                    &mut frame.software,
+                    &self.font,
+                    &dbg,
+                    10.0,
+                    26.0,
+                    1.6,
+                    [0.85, 1.0, 0.85, 0.95],
+                );
+                let mode = if self.player.flying {
+                    "MODE FLY"
+                } else if self.player.in_water {
+                    "MODE SWIM"
+                } else {
+                    "MODE WALK"
+                };
+                let dbg2 = format!(
+                    "YAW {:.0}  PITCH {:.0}  {}  SEED {}",
+                    self.player.yaw.to_degrees(),
+                    self.player.pitch.to_degrees(),
+                    mode,
+                    self.world.seed
+                );
+                hud::draw_text_shadow(
+                    &mut frame.software,
+                    &self.font,
+                    &dbg2,
+                    10.0,
+                    44.0,
+                    1.6,
+                    [0.85, 1.0, 0.85, 0.95],
+                );
+            }
+        } else {
+            hud::draw_pause_overlay(&mut frame.software, &self.font, &self.white, w, h);
+        }
+        Ok(())
+    }
+}
+
+fn find_spawn(world: &World) -> Vec3 {
+    let w = world.width();
+    let d = world.depth();
+    let cx = w / 2;
+    let cz = d / 2;
+    let mut found = (cx, cz);
+    'outer: for r in 0..60 {
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dz.abs() != r {
+                    continue;
+                }
+                let x = cx + dx;
+                let z = cz + dz;
+                if x > 2 && z > 2 && x < w - 3 && z < d - 3 {
+                    let h = world.column_height(x, z);
+                    if h > SEA_LEVEL + 1 && world.get(x, h, z) == GRASS {
+                        found = (x, z);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let (sx, sz) = found;
+    let h = world.column_height(sx, sz);
+    Vec3::new(sx as f32 + 0.5, h as f32 + 1.001, sz as f32 + 0.5)
+}

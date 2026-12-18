@@ -1,0 +1,46 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Unit and integration tests
+        run: cargo test --release
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Built-in selftest
+        run: target/release/ferrum-craft.exe --selftest
+
+      - name: Package game
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package | Out-Null
+          Copy-Item target/release/ferrum-craft.exe package
+          Copy-Item ferrum.toml package
+          foreach ($d in "assets", "config", "fonts", "scenes", "shaders") {
+            Copy-Item $d package -Recurse
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrum-craft-windows-x64
+          path: package/
+          if-no-files-found: error

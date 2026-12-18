@@ -1,0 +1,26 @@
+[project]
+name = "Ferrum Craft"
+version = "0.1.0"
+engine_version = "5465532a6a9312cf17371c0ba217af61dae7b3aa"
+bundle_identifier = "com.lolicks.ferrum_craft"
+
+[platform]
+target = "auto"
+
+[graphics]
+backend = "software"
+
+[assets]
+directories = ["assets"]
+shader_directories = ["shaders"]
+font_directories = ["fonts"]
+scene_directories = ["scenes"]
+
+[build]
+profile = "release"
+entry_scene = "scenes/main.json"
+
+[app]
+title = "Ferrum Craft"
+width = 960
+height = 600
