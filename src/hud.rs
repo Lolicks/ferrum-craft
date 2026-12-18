@@ -65,15 +65,31 @@ pub fn draw_text_shadow(
     draw_text(sw, font, text, x, y, scale, color);
 }
 
+/// HUD scale relative to the reference 330px-tall internal framebuffer, so
+/// the interface keeps the same apparent size at any render scale.
+pub fn hud_scale(h: u32) -> f32 {
+    (h as f32 / 330.0).clamp(0.45, 1.6)
+}
+
+pub fn hotbar_metrics(h: u32) -> (f32, f32) {
+    let k = hud_scale(h);
+    (44.0 * k, 4.0 * k)
+}
+
 pub fn draw_crosshair(sw: &mut SoftwareRenderer, white: &Texture, w: u32, h: u32) {
+    let k = hud_scale(h);
     let cx = (w as f32 * 0.5).floor();
     let cy = (h as f32 * 0.5).floor();
+    let long = (9.0 * k).round().max(4.0);
+    let thick = (3.0 * k).round().max(1.0);
+    let thin = (2.0 * k).round().max(1.0);
     let dark = [0.0, 0.0, 0.0, 0.6];
     let light = [1.0, 1.0, 1.0, 0.9];
-    fill_rect(sw, white, cx - 9.0, cy - 1.5, 18.0, 3.0, dark);
-    fill_rect(sw, white, cx - 1.5, cy - 9.0, 3.0, 18.0, dark);
-    fill_rect(sw, white, cx - 8.0, cy - 1.0, 16.0, 2.0, light);
-    fill_rect(sw, white, cx - 1.0, cy - 8.0, 2.0, 16.0, light);
+    fill_rect(sw, white, cx - long, cy - thick * 0.5, long * 2.0, thick, dark);
+    fill_rect(sw, white, cx - thick * 0.5, cy - long, thick, long * 2.0, dark);
+    let l2 = (long - 1.0).max(2.0);
+    fill_rect(sw, white, cx - l2, cy - thin * 0.5, l2 * 2.0, thin, light);
+    fill_rect(sw, white, cx - thin * 0.5, cy - l2, thin, l2 * 2.0, light);
 }
 
 pub fn draw_hotbar(
@@ -85,20 +101,22 @@ pub fn draw_hotbar(
     w: u32,
     h: u32,
 ) {
-    let slot = 44.0_f32;
-    let gap = 4.0_f32;
+    let k = hud_scale(h);
+    let (slot, gap) = hotbar_metrics(h);
     let total = 9.0 * slot + 8.0 * gap;
     let x0 = (w as f32 - total) * 0.5;
-    let y0 = h as f32 - slot - 10.0;
+    let y0 = h as f32 - slot - 10.0 * k;
+    let pad = 5.0 * k;
     fill_rect(
         sw,
         white,
-        x0 - 6.0,
-        y0 - 6.0,
-        total + 12.0,
-        slot + 12.0,
+        x0 - pad,
+        y0 - pad,
+        total + pad * 2.0,
+        slot + pad * 2.0,
         [0.03, 0.04, 0.07, 0.62],
     );
+    let inset = (slot * 0.16).max(3.0);
     for i in 0..9 {
         let sx = x0 + i as f32 * (slot + gap);
         let bg = if i == selected {
@@ -108,16 +126,18 @@ pub fn draw_hotbar(
         };
         fill_rect(sw, white, sx, y0, slot, slot, bg);
         let uv = crate::atlas::tile_uv(crate::atlas::block_tile(hotbar[i], 0));
-        let mut icon = SoftwareSprite::new([sx + 7.0, y0 + 7.0], [slot - 14.0, slot - 14.0]);
+        let mut icon =
+            SoftwareSprite::new([sx + inset, y0 + inset], [slot - inset * 2.0, slot - inset * 2.0]);
         icon.uv = uv;
         sw.draw_sprite(atlas, &icon, Sampler::default());
     }
     let sx = x0 + selected as f32 * (slot + gap);
     let c = [1.0, 0.93, 0.55, 0.95];
-    fill_rect(sw, white, sx - 2.0, y0 - 2.0, slot + 4.0, 3.0, c);
-    fill_rect(sw, white, sx - 2.0, y0 + slot - 1.0, slot + 4.0, 3.0, c);
-    fill_rect(sw, white, sx - 2.0, y0 - 2.0, 3.0, slot + 4.0, c);
-    fill_rect(sw, white, sx + slot - 1.0, y0 - 2.0, 3.0, slot + 4.0, c);
+    let b = (2.0 * k).round().max(1.0);
+    fill_rect(sw, white, sx - b, y0 - b, slot + b * 2.0, b, c);
+    fill_rect(sw, white, sx - b, y0 + slot, slot + b * 2.0, b, c);
+    fill_rect(sw, white, sx - b, y0 - b, b, slot + b * 2.0, c);
+    fill_rect(sw, white, sx + slot, y0 - b, b, slot + b * 2.0, c);
 }
 
 pub fn draw_pause_overlay(
@@ -130,7 +150,7 @@ pub fn draw_pause_overlay(
     let wf = w as f32;
     let hf = h as f32;
     fill_rect(sw, white, 0.0, 0.0, wf, hf, [0.02, 0.03, 0.06, 0.58]);
-    let k = (wf / 528.0).min(hf / 330.0).clamp(0.55, 1.4);
+    let k = hud_scale(h);
     let title = "FERRUM CRAFT";
     let ts = 4.0 * k;
     draw_text_shadow(
@@ -138,7 +158,7 @@ pub fn draw_pause_overlay(
         font,
         title,
         (wf - text_width(title, ts)) * 0.5,
-        hf * 0.13,
+        hf * 0.12,
         ts,
         [1.0, 0.95, 0.72, 1.0],
     );
@@ -149,7 +169,7 @@ pub fn draw_pause_overlay(
         font,
         sub,
         (wf - text_width(sub, ss)) * 0.5,
-        hf * 0.13 + 34.0 * k,
+        hf * 0.12 + 34.0 * k,
         ss,
         [0.85, 1.0, 0.85, 1.0],
     );
@@ -161,7 +181,7 @@ pub fn draw_pause_overlay(
         "F3 - DEBUG INFO    ARROWS - TURN CAMERA",
     ];
     let ls = 1.6 * k;
-    let mut y = hf * 0.42;
+    let mut y = hf * 0.40;
     for line in lines {
         draw_text_shadow(
             sw,

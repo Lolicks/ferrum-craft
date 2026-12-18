@@ -16,7 +16,8 @@ use crate::hud;
 use crate::player::{self, Player};
 use crate::world::{self, RayHit, World, AIR, GRASS, SEA_LEVEL, WATER, WORLD_HEIGHT};
 
-pub const DEFAULT_RENDER_DIST: i32 = 4;
+pub const DEFAULT_RENDER_DIST: i32 = 3;
+pub const WORLD_CHUNKS: usize = 8;
 pub const FOV_Y: f32 = 1.221_730_5; // 70 degrees
 const NEAR: f32 = 0.08;
 const FAR: f32 = 180.0;
@@ -182,6 +183,9 @@ pub struct Game {
     pub stat_frags: u64,
     pub stat_culled: u64,
     pub stat_frames: u64,
+    /// Test/demo mode: run without cursor capture (used with `--play`).
+    pub auto_test: bool,
+    visible: Vec<(f32, usize)>,
     pending_shift: (f32, f32),
     has_pending: bool,
     skip_look: bool,
@@ -190,7 +194,7 @@ pub struct Game {
 
 impl Game {
     pub fn new(seed: u32) -> Self {
-        let world = World::generate(seed, 10, 10);
+        let world = World::generate(seed, WORLD_CHUNKS, WORLD_CHUNKS);
         let atlas = atlas::build_atlas();
         let white = Texture::solid(2, 2, [255, 255, 255, 255]);
         let font = font::build_font();
@@ -222,6 +226,8 @@ impl Game {
             stat_frags: 0,
             stat_culled: 0,
             stat_frames: 0,
+            auto_test: false,
+            visible: Vec::with_capacity(WORLD_CHUNKS * WORLD_CHUNKS),
             pending_shift: (0.0, 0.0),
             has_pending: false,
             skip_look: true,
@@ -293,7 +299,7 @@ impl Game {
             }
         }
         self.render(frame.software)?;
-        if !self.paused {
+        if !self.paused && !self.auto_test {
             if let Some(center) = recenter_cursor() {
                 let pos = self.last_mouse_pos;
                 self.pending_shift = (center.0 - pos.0, center.1 - pos.1);
@@ -310,7 +316,7 @@ impl Game {
                 || frame.input.key_just_pressed(KeyCode::Escape)
             {
                 self.resume(frame);
-            } else {
+            } else if !self.auto_test {
                 frame.set_cursor_visible(true);
             }
             return;
@@ -319,7 +325,9 @@ impl Game {
             self.pause(frame);
             return;
         }
-        frame.set_cursor_visible(false);
+        if !self.auto_test {
+            frame.set_cursor_visible(false);
+        }
         let input = frame.input;
 
         // --- mouse look with synthetic recentering compensation ---
@@ -495,12 +503,15 @@ impl Game {
         let max_d2 = max_d * max_d;
         let vp = camera.view_projection;
 
-        // Opaque chunk geometry (distance + frustum culled).
+        // Distance + frustum cull, then sort near-to-far so the depth test
+        // rejects hidden far fragments before they are shaded.
+        self.visible.clear();
         for cz in 0..chunks_z {
             for cx in 0..chunks_x {
                 let ccx = cx as f32 * 16.0 + 8.0 - eye.x;
                 let ccz = cz as f32 * 16.0 + 8.0 - eye.z;
-                if ccx * ccx + ccz * ccz > max_d2 {
+                let d2 = ccx * ccx + ccz * ccz;
+                if d2 > max_d2 {
                     continue;
                 }
                 let x0 = cx as f32 * 16.0;
@@ -508,9 +519,19 @@ impl Game {
                 if !chunk_in_frustum(&vp, x0, 0.0, z0, x0 + 16.0, WORLD_HEIGHT as f32, z0 + 16.0) {
                     continue;
                 }
-                if let Some(mesh) = &self.world.chunks[cz * chunks_x + cx].opaque {
-                    sw.draw_mesh(mesh, &camera, &draw_opaque);
+                let idx = cz * chunks_x + cx;
+                let ch = &self.world.chunks[idx];
+                if ch.opaque.is_some() || ch.water.is_some() {
+                    self.visible.push((d2, idx));
                 }
+            }
+        }
+        self.visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Opaque chunk geometry, front to back.
+        for &(_, idx) in &self.visible {
+            if let Some(mesh) = &self.world.chunks[idx].opaque {
+                sw.draw_mesh(mesh, &camera, &draw_opaque);
             }
         }
         let t1 = Instant::now();
@@ -551,21 +572,10 @@ impl Game {
             },
             ..MeshDraw::default()
         };
-        for cz in 0..chunks_z {
-            for cx in 0..chunks_x {
-                let ccx = cx as f32 * 16.0 + 8.0 - eye.x;
-                let ccz = cz as f32 * 16.0 + 8.0 - eye.z;
-                if ccx * ccx + ccz * ccz > max_d2 {
-                    continue;
-                }
-                let x0 = cx as f32 * 16.0;
-                let z0 = cz as f32 * 16.0;
-                if !chunk_in_frustum(&vp, x0, 0.0, z0, x0 + 16.0, WORLD_HEIGHT as f32, z0 + 16.0) {
-                    continue;
-                }
-                if let Some(mesh) = &self.world.chunks[cz * chunks_x + cx].water {
-                    sw.draw_mesh(mesh, &camera, &draw_water);
-                }
+        // Far to near, so overlapping transparent surfaces blend correctly.
+        for &(_, idx) in self.visible.iter().rev() {
+            if let Some(mesh) = &self.world.chunks[idx].water {
+                sw.draw_mesh(mesh, &camera, &draw_water);
             }
         }
         let t3 = Instant::now();
@@ -611,15 +621,19 @@ impl Game {
                 w,
                 h,
             );
+            let k = hud::hud_scale(h);
+            let ts = 1.6 * k;
+            let (slot, _gap) = hud::hotbar_metrics(h);
             let name = world::block_name(self.hotbar[self.selected]);
-            let ns = 2.0;
+            let ns = 2.0 * k;
             let nx = (wf - hud::text_width(name, ns)) * 0.5;
+            let name_y = hf - slot - 10.0 * k - 5.0 * k - 19.0 * k - 8.0 * k;
             hud::draw_text_shadow(
                 sw,
                 &self.font,
                 name,
                 nx,
-                hf - 84.0,
+                name_y,
                 ns,
                 [1.0, 0.97, 0.85, 1.0],
             );
@@ -636,9 +650,9 @@ impl Game {
                 sw,
                 &self.font,
                 &info,
-                10.0,
-                8.0,
-                1.6,
+                9.0 * k,
+                7.0 * k,
+                ts,
                 [1.0, 1.0, 1.0, 0.95],
             );
             if self.debug {
@@ -650,9 +664,9 @@ impl Game {
                     sw,
                     &self.font,
                     &dbg,
-                    10.0,
-                    26.0,
-                    1.6,
+                    9.0 * k,
+                    7.0 * k + 17.0 * k,
+                    ts,
                     [0.85, 1.0, 0.85, 0.95],
                 );
                 let mode = if self.player.flying {
@@ -673,9 +687,9 @@ impl Game {
                     sw,
                     &self.font,
                     &dbg2,
-                    10.0,
-                    44.0,
-                    1.6,
+                    9.0 * k,
+                    7.0 * k + 34.0 * k,
+                    ts,
                     [0.85, 1.0, 0.85, 0.95],
                 );
             }
@@ -874,34 +888,46 @@ pub fn bench(frames: u32) {
         sp_start.elapsed().as_secs_f64() * 1000.0 / sp_iters as f64
     );
 
-    // Whole scene at different render distances.
-    for dist in [2, 3, 4] {
-        game.render_dist = dist;
-        game.stage_ms = [0.0; 5];
-        game.stat_tris = 0;
-        game.stat_frags = 0;
-        game.stat_culled = 0;
-        game.stat_frames = 0;
-        let iters = 8u32;
-        let t = Instant::now();
-        for i in 0..iters {
-            game.elapsed = i as f32 / 30.0;
-            game.target = game
-                .world
-                .raycast(game.player.eye(), game.player.forward(), 6.0);
+    // Whole scene at different resolutions and render distances.
+    for (bw, bh) in [(528u32, 330u32), (336, 210)] {
+        let mut sw = SoftwareRenderer::new(bw, bh);
+        for dist in [2, 3, 4] {
+            game.render_dist = dist;
+            game.stage_ms = [0.0; 5];
+            game.stat_tris = 0;
+            game.stat_frags = 0;
+            game.stat_culled = 0;
+            game.stat_frames = 0;
+            let iters = 6u32;
+            // one warmup frame
             game.render(&mut sw).expect("render");
+            game.stage_ms = [0.0; 5];
+            game.stat_tris = 0;
+            game.stat_frags = 0;
+            game.stat_culled = 0;
+            game.stat_frames = 0;
+            let t = Instant::now();
+            for i in 0..iters {
+                game.elapsed = i as f32 / 30.0;
+                game.target = game
+                    .world
+                    .raycast(game.player.eye(), game.player.forward(), 6.0);
+                game.render(&mut sw).expect("render");
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let stages = game.stage_ms.map(|v| (v / iters as f64 * 10.0).round() / 10.0);
+            println!(
+                "  scene {}x{} dist={}: {:.1} ms/frame tris={} frags={} culled={} stages={:?}",
+                bw,
+                bh,
+                dist,
+                ms,
+                game.stat_tris / iters as u64,
+                game.stat_frags / iters as u64,
+                game.stat_culled / iters as u64,
+                stages
+            );
         }
-        let ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-        let stages = game.stage_ms.map(|v| (v / iters as f64 * 10.0).round() / 10.0);
-        println!(
-            "  scene dist={}: {:.1} ms/frame tris={} frags={} culled={} stages={:?}",
-            dist,
-            ms,
-            game.stat_tris / iters as u64,
-            game.stat_frags / iters as u64,
-            game.stat_culled / iters as u64,
-            stages
-        );
     }
 }
 

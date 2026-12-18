@@ -223,23 +223,24 @@ impl World {
                 }
             }
         }
-        // Trees on a coarse jittered grid.
-        let mut gz = 3i32;
-        while gz < depth - 3 {
-            let mut gx = 3i32;
-            while gx < width - 3 {
-                let jx = gx + (hash2(gx, gz, seed ^ 0x51) % 3) as i32;
-                let jz = gz + (hash2(gx, gz, seed ^ 0x77) % 3) as i32;
-                if hash2(gx, gz, seed ^ 0xabcd) % 100 < 44 {
+        // Trees on a coarse jittered grid. Kept sparse and compact to limit
+        // triangle count on low-end CPUs.
+        let mut gz = 4i32;
+        while gz < depth - 4 {
+            let mut gx = 4i32;
+            while gx < width - 4 {
+                let jx = gx + (hash2(gx, gz, seed ^ 0x51) % 4) as i32;
+                let jz = gz + (hash2(gx, gz, seed ^ 0x77) % 4) as i32;
+                if hash2(gx, gz, seed ^ 0xabcd) % 100 < 38 {
                     let h = heights[(jz * width + jx) as usize];
                     if h > SEA_LEVEL + 1 && h < 35 && world.get(jx, h, jz) == GRASS {
-                        let trunk = 4 + (hash2(jx, jz, seed ^ 0x99) % 3) as i32;
+                        let trunk = 4 + (hash2(jx, jz, seed ^ 0x99) % 2) as i32;
                         world.plant_tree(jx, h + 1, jz, trunk);
                     }
                 }
-                gx += 5;
+                gx += 6;
             }
-            gz += 5;
+            gz += 6;
         }
         world.rebuild_all();
         world
@@ -263,10 +264,10 @@ impl World {
         let top = base_y + trunk - 1;
         for dy in 0..=3 {
             let y = top - 2 + dy;
-            let radius: i32 = if dy <= 1 { 2 } else { 1 };
+            let radius: i32 = if dy == 0 { 2 } else { 1 };
             for dz in -radius..=radius {
                 for dx in -radius..=radius {
-                    if dx.abs() == radius && dz.abs() == radius && dy <= 1 {
+                    if radius == 2 && dx.abs() == 2 && dz.abs() == 2 {
                         continue;
                     }
                     if dy == 3 && dx.abs() + dz.abs() > 1 {
