@@ -8,6 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let frames = ferrum_app::parse_target_frames();
+    if args.iter().any(|a| a == "--bench") {
+        ferrum_craft::game::bench(frames.max(10));
+        return Ok(());
+    }
     let scale = ferrum_app::render_scale_from_env().unwrap_or(0.55);
     let config = AppConfig::new("Ferrum Craft", 960, 600)
         .with_software_renderer()

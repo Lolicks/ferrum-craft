@@ -1,10 +1,13 @@
 //! Game state, input handling, physics glue and 3D rendering.
 
+use std::time::Instant;
+
 use ferrum_app::Frame;
-use ferrum_core::math::{Mat4, Vec3};
+use ferrum_core::math::{Mat4, Vec3, Vec4};
 use ferrum_input::{KeyCode, MouseButton};
 use ferrum_render::{
-    BitmapFont, Blend, Camera3D, DrawState, Mesh, MeshDraw, MeshVertex, Shading, Texture,
+    BitmapFont, Blend, Camera3D, DrawState, Mesh, MeshDraw, MeshVertex, Shading, SoftwareRenderer,
+    Texture,
 };
 
 use crate::atlas;
@@ -173,6 +176,12 @@ pub struct Game {
     pub spawn: Vec3,
     pub target: Option<RayHit>,
     pub elapsed: f32,
+    /// Accumulated render stage timings (ms): opaque, clouds, water, outline, hud.
+    pub stage_ms: [f64; 5],
+    pub stat_tris: u64,
+    pub stat_frags: u64,
+    pub stat_culled: u64,
+    pub stat_frames: u64,
     pending_shift: (f32, f32),
     has_pending: bool,
     skip_look: bool,
@@ -208,6 +217,11 @@ impl Game {
             spawn,
             target: None,
             elapsed: 0.0,
+            stage_ms: [0.0; 5],
+            stat_tris: 0,
+            stat_frags: 0,
+            stat_culled: 0,
+            stat_frames: 0,
             pending_shift: (0.0, 0.0),
             has_pending: false,
             skip_look: true,
@@ -293,6 +307,7 @@ impl Game {
         if self.paused {
             if frame.input.mouse_just_pressed(MouseButton::Left)
                 || frame.input.key_just_pressed(KeyCode::Enter)
+                || frame.input.key_just_pressed(KeyCode::Escape)
             {
                 self.resume(frame);
             } else {
@@ -423,10 +438,11 @@ impl Game {
         }
     }
 
-    fn render(&mut self, frame: &mut Frame<'_>) -> Result<(), String> {
-        frame.software.reset_stats();
-        let w = frame.software.width();
-        let h = frame.software.height();
+    fn render(&mut self, sw: &mut SoftwareRenderer) -> Result<(), String> {
+        let t0 = Instant::now();
+        sw.reset_stats();
+        let w = sw.width();
+        let h = sw.height();
         let hf = h as f32;
         let wf = w as f32;
 
@@ -440,7 +456,7 @@ impl Game {
         let underwater = eye_block == WATER;
         let clear = if underwater { UNDERWATER_CLEAR } else { SKY_CLEAR };
         let fog_color = if underwater { UNDERWATER_FOG } else { FOG_COLOR };
-        frame.software.clear(clear);
+        sw.clear(clear);
 
         let target = eye + forward;
         let aspect = wf / hf.max(1.0);
@@ -477,30 +493,27 @@ impl Game {
         let chunks_z = self.world.chunks_z;
         let max_d = self.render_dist as f32 * 16.0 + 14.0;
         let max_d2 = max_d * max_d;
-        let flat_len = (forward.x * forward.x + forward.z * forward.z).sqrt();
-        let (fx, fz) = if flat_len > 1e-4 {
-            (forward.x / flat_len, forward.z / flat_len)
-        } else {
-            (0.0, 0.0)
-        };
+        let vp = camera.view_projection;
 
-        // Opaque chunk geometry.
+        // Opaque chunk geometry (distance + frustum culled).
         for cz in 0..chunks_z {
             for cx in 0..chunks_x {
                 let ccx = cx as f32 * 16.0 + 8.0 - eye.x;
                 let ccz = cz as f32 * 16.0 + 8.0 - eye.z;
-                let d2 = ccx * ccx + ccz * ccz;
-                if d2 > max_d2 {
+                if ccx * ccx + ccz * ccz > max_d2 {
                     continue;
                 }
-                if d2 > 30.0 * 30.0 && (ccx * fx + ccz * fz) < -12.0 {
+                let x0 = cx as f32 * 16.0;
+                let z0 = cz as f32 * 16.0;
+                if !chunk_in_frustum(&vp, x0, 0.0, z0, x0 + 16.0, WORLD_HEIGHT as f32, z0 + 16.0) {
                     continue;
                 }
                 if let Some(mesh) = &self.world.chunks[cz * chunks_x + cx].opaque {
-                    frame.software.draw_mesh(mesh, &camera, &draw_opaque);
+                    sw.draw_mesh(mesh, &camera, &draw_opaque);
                 }
             }
         }
+        let t1 = Instant::now();
 
         // Clouds.
         let drift = (self.elapsed * 0.6).sin() * 5.0;
@@ -519,7 +532,8 @@ impl Game {
             },
             ..MeshDraw::default()
         };
-        frame.software.draw_mesh(&self.clouds, &camera, &draw_clouds);
+        sw.draw_mesh(&self.clouds, &camera, &draw_clouds);
+        let t2 = Instant::now();
 
         // Translucent water surfaces.
         let draw_water = MeshDraw {
@@ -541,18 +555,20 @@ impl Game {
             for cx in 0..chunks_x {
                 let ccx = cx as f32 * 16.0 + 8.0 - eye.x;
                 let ccz = cz as f32 * 16.0 + 8.0 - eye.z;
-                let d2 = ccx * ccx + ccz * ccz;
-                if d2 > max_d2 {
+                if ccx * ccx + ccz * ccz > max_d2 {
                     continue;
                 }
-                if d2 > 30.0 * 30.0 && (ccx * fx + ccz * fz) < -12.0 {
+                let x0 = cx as f32 * 16.0;
+                let z0 = cz as f32 * 16.0;
+                if !chunk_in_frustum(&vp, x0, 0.0, z0, x0 + 16.0, WORLD_HEIGHT as f32, z0 + 16.0) {
                     continue;
                 }
                 if let Some(mesh) = &self.world.chunks[cz * chunks_x + cx].water {
-                    frame.software.draw_mesh(mesh, &camera, &draw_water);
+                    sw.draw_mesh(mesh, &camera, &draw_water);
                 }
             }
         }
+        let t3 = Instant::now();
 
         // Targeted block outline.
         if !self.paused {
@@ -576,17 +592,18 @@ impl Game {
                     },
                     ..MeshDraw::default()
                 };
-                frame.software.draw_mesh(&self.outline, &camera, &draw_outline);
+                sw.draw_mesh(&self.outline, &camera, &draw_outline);
             }
         }
 
-        let stats = frame.software.stats();
+        let stats = sw.stats();
+        let t4 = Instant::now();
 
         // --- HUD ---
         if !self.paused {
-            hud::draw_crosshair(&mut frame.software, &self.white, w, h);
+            hud::draw_crosshair(sw, &self.white, w, h);
             hud::draw_hotbar(
-                &mut frame.software,
+                sw,
                 &self.atlas,
                 &self.white,
                 &self.hotbar,
@@ -598,7 +615,7 @@ impl Game {
             let ns = 2.0;
             let nx = (wf - hud::text_width(name, ns)) * 0.5;
             hud::draw_text_shadow(
-                &mut frame.software,
+                sw,
                 &self.font,
                 name,
                 nx,
@@ -616,7 +633,7 @@ impl Game {
                 self.render_dist
             );
             hud::draw_text_shadow(
-                &mut frame.software,
+                sw,
                 &self.font,
                 &info,
                 10.0,
@@ -630,7 +647,7 @@ impl Game {
                     stats.triangles, stats.fragments, stats.culled, stats.draw_calls
                 );
                 hud::draw_text_shadow(
-                    &mut frame.software,
+                    sw,
                     &self.font,
                     &dbg,
                     10.0,
@@ -653,7 +670,7 @@ impl Game {
                     self.world.seed
                 );
                 hud::draw_text_shadow(
-                    &mut frame.software,
+                    sw,
                     &self.font,
                     &dbg2,
                     10.0,
@@ -663,10 +680,99 @@ impl Game {
                 );
             }
         } else {
-            hud::draw_pause_overlay(&mut frame.software, &self.font, &self.white, w, h);
+            hud::draw_pause_overlay(sw, &self.font, &self.white, w, h);
         }
+        let t_end = Instant::now();
+        self.stage_ms[0] += (t1 - t0).as_secs_f64() * 1000.0;
+        self.stage_ms[1] += (t2 - t1).as_secs_f64() * 1000.0;
+        self.stage_ms[2] += (t3 - t2).as_secs_f64() * 1000.0;
+        self.stage_ms[3] += (t4 - t3).as_secs_f64() * 1000.0;
+        self.stage_ms[4] += (t_end - t4).as_secs_f64() * 1000.0;
+        self.stat_tris += stats.triangles;
+        self.stat_frags += stats.fragments;
+        self.stat_culled += stats.culled;
+        self.stat_frames += 1;
         Ok(())
     }
+}
+
+/// Conservative AABB-vs-frustum test in clip space: the box is rejected only
+/// when all 8 corners lie outside the same clip plane.
+fn chunk_in_frustum(vp: &Mat4, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> bool {
+    let mut out_left = true;
+    let mut out_right = true;
+    let mut out_bottom = true;
+    let mut out_top = true;
+    let mut out_near = true;
+    let mut out_far = true;
+    for &x in &[x0, x1] {
+        for &y in &[y0, y1] {
+            for &z in &[z0, z1] {
+                let p = *vp * Vec4::new(x, y, z, 1.0);
+                if p.x + p.w >= 0.0 {
+                    out_left = false;
+                }
+                if p.w - p.x >= 0.0 {
+                    out_right = false;
+                }
+                if p.y + p.w >= 0.0 {
+                    out_bottom = false;
+                }
+                if p.w - p.y >= 0.0 {
+                    out_top = false;
+                }
+                if p.z >= 0.0 {
+                    out_near = false;
+                }
+                if p.w - p.z >= 0.0 {
+                    out_far = false;
+                }
+            }
+        }
+    }
+    !(out_left || out_right || out_bottom || out_top || out_near || out_far)
+}
+
+/// Offscreen render benchmark: `ferrum-craft.exe --bench --frames=N`.
+pub fn bench(frames: u32) {
+    let mut game = Game::new(1337);
+    game.paused = false;
+    let mut sw = SoftwareRenderer::new(528, 330);
+    let frames = frames.max(1);
+    let start = Instant::now();
+    for i in 0..frames {
+        game.elapsed = i as f32 / 30.0;
+        game.player.yaw = 0.7 + i as f32 * 0.01;
+        game.target = game
+            .world
+            .raycast(game.player.eye(), game.player.forward(), 6.0);
+        game.render(&mut sw).expect("render");
+    }
+    let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let n = frames as f64;
+    println!(
+        "bench: frames={} total_ms={:.1} ms_per_frame={:.2} (fps {:.1})",
+        frames,
+        total_ms,
+        total_ms / n,
+        1000.0 * n / total_ms
+    );
+    println!(
+        "  stages ms/frame: opaque={:.2} clouds={:.2} water={:.2} outline={:.2} hud={:.2}",
+        game.stage_ms[0] / n,
+        game.stage_ms[1] / n,
+        game.stage_ms[2] / n,
+        game.stage_ms[3] / n,
+        game.stage_ms[4] / n
+    );
+    let f = frames as u64;
+    println!(
+        "  per frame: triangles={} fragments={} culled={} frames={}",
+        game.stat_tris / f,
+        game.stat_frags / f,
+        game.stat_culled / f,
+        game.stat_frames
+    );
 }
 
 fn find_spawn(world: &World) -> Vec3 {
