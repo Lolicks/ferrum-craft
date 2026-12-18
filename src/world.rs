@@ -263,7 +263,7 @@ impl World {
         let top = base_y + trunk - 1;
         for dy in 0..=3 {
             let y = top - 2 + dy;
-            let radius = if dy <= 1 { 2 } else if dy == 2 { 1 } else { 1 };
+            let radius: i32 = if dy <= 1 { 2 } else { 1 };
             for dz in -radius..=radius {
                 for dx in -radius..=radius {
                     if dx.abs() == radius && dz.abs() == radius && dy <= 1 {
@@ -523,7 +523,7 @@ impl World {
         } else {
             f32::INFINITY
         };
-        let mut normal = [0i32; 3];
+        let mut normal: [i32; 3];
         for _ in 0..256 {
             let t;
             if t_max_x <= t_max_y && t_max_x <= t_max_z {

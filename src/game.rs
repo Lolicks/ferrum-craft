@@ -4,7 +4,7 @@ use ferrum_app::Frame;
 use ferrum_core::math::{Mat4, Vec3};
 use ferrum_input::{KeyCode, MouseButton};
 use ferrum_render::{
-    BitmapFont, Blend, Camera3D, DrawState, Mesh, MeshDraw, MeshVertex, Sampler, Shading, Texture,
+    BitmapFont, Blend, Camera3D, DrawState, Mesh, MeshDraw, MeshVertex, Shading, Texture,
 };
 
 use crate::atlas;
@@ -568,6 +568,7 @@ impl Game {
                         shading: Shading::Unlit,
                         blend: Blend::Opaque,
                         cull: true,
+                        fog_color: [0.0; 3],
                         fog_density: 0.0,
                         fog_start: 0.0,
                         fog_end: f32::MAX,
@@ -579,7 +580,7 @@ impl Game {
             }
         }
 
-        let stats = *frame.software.stats();
+        let stats = frame.software.stats();
 
         // --- HUD ---
         if !self.paused {
@@ -674,7 +675,7 @@ fn find_spawn(world: &World) -> Vec3 {
     let cx = w / 2;
     let cz = d / 2;
     let mut found = (cx, cz);
-    'outer: for r in 0..60 {
+    'outer: for r in 0..60i32 {
         for dz in -r..=r {
             for dx in -r..=r {
                 if dx.abs() != r && dz.abs() != r {
